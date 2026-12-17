@@ -14,8 +14,12 @@
  *   AudioTrack          getCblk, start, stop, flush, mute, pause, unref
  *   AudioRecord         getCblk, start, stop, unref
  *
- * The model is minimal: one output (handle 1), one input (handle 2), one
- * track and one record, all 48 kHz stereo 16-bit. Other function IDs are
+ * The model is minimal: up to two tracks (TRACK_COUNT) and one record, all
+ * 16-bit. getOutput() and getInput() pick the codec channels from the channel
+ * mask: a handle each for the left channel (speaker / microphone), the right
+ * one (BK4819 TX / RX) and both. createTrack() and openRecord() then set the
+ * rate: 8, 16, 24 or 48 kHz, resampled here (streams.c). A track on codec
+ * channels another live track uses replaces it. Other function IDs are
  * answered with AF_INVALID_OPERATION.
  *
  * Transport: each call is an LSF property set. The RPC thread posts it to
@@ -39,17 +43,20 @@ extern IC_Allocator *g_pAllocator;	/* LSF server, lsf.c */
 
 struct af_state g_af = {
 	.master_volume_q12 = 1 << 12,
-	.sampling_rate = PCM_SAMPLE_RATE,
+	.sampling_rate = CODEC_RATE,
 };
 
-#define AF_OUTPUT_HANDLE 1
-#define AF_INPUT_HANDLE  2
-#define AF_OBJECT_IFACE  1	/* interface ID of the single track / record */
+/* Handles: 1-2 both codec channels, 3 left, 4 right. */
+#define AF_OUTPUT_HANDLE       1	/* both codec channels */
+#define AF_INPUT_HANDLE        2	/* both codec channels */
+#define AF_LEFT_HANDLE         3	/* speaker / microphone */
+#define AF_RIGHT_HANDLE        4	/* BK4819 TX / RX */
+#define AF_OBJECT_IFACE        1	/* interface ID of track 0 and of the record */
 
 #define AF_BINDER(property, iface) BINDER_U32(PROPERTY_GROUP_ID_AUDIOFLINGER, (property), (iface))
 #define FLINGER_BINDER   AF_BINDER(IAUDIOFLINGER_PROPERTY, 0)
 #define POLICY_BINDER    AF_BINDER(IAUDIOPOLICYSERVICE_PROPERTY, 0)
-#define TRACK_BINDER     AF_BINDER(IAUDIOTRACK_PROPERTY, AF_OBJECT_IFACE)
+#define TRACK_BINDER(t)  AF_BINDER(IAUDIOTRACK_PROPERTY, AF_OBJECT_IFACE + (t))
 #define RECORD_BINDER    AF_BINDER(IAUDIORECORD_PROPERTY, AF_OBJECT_IFACE)
 
 /*
@@ -58,21 +65,23 @@ struct af_state g_af = {
  * (out, volumeLR, bufferTimeoutMs, waitTimeMs), the DSP others, and each side
  * only ever writes back its own lines.
  */
-SHARE_SRAM static audio_track_cblk_t s_track_cblk;
+SHARE_SRAM static audio_track_cblk_t s_track_cblk[TRACK_COUNT];
 SHARE_SRAM static audio_track_cblk_t s_record_cblk;
 
-/* Track buffer size reported to the client: the stream FIFO. */
-#define TRACK_FRAME_COUNT (PCM_FRAME_SAMPLES * STREAM_FIFO_FRAMES)
+static struct stream_format s_track_format[TRACK_COUNT];	/* of the live tracks */
 
 static uint32_t s_rpc_count, s_param_calls;
 
 static void
 publish_state(void)
 {
-	diag_set(DW_STATE, (g_af.record_running ? DS_RECORD_RUNNING : 0) |
-			   (g_af.track_running ? DS_TRACK_RUNNING : 0) |
-			   (g_af.record_alive ? DS_RECORD_ALIVE : 0) |
-			   (g_af.track_alive ? DS_TRACK_ALIVE : 0));
+	uint32_t s = (g_af.record_running ? DS_RECORD_RUNNING : 0) |
+		     (g_af.record_alive ? DS_RECORD_ALIVE : 0);
+
+	for (unsigned int t = 0; t < TRACK_COUNT; t++)
+		s |= (g_af.track[t].running ? DS_TRACK_RUNNING << DS_TRACK_SHIFT * t : 0) |
+		     (g_af.track[t].alive ? DS_TRACK_ALIVE << DS_TRACK_SHIFT * t : 0);
+	diag_set(DW_STATE, s);
 }
 
 /* ---- replies ------------------------------------------------------------------ */
@@ -274,18 +283,21 @@ params_get(const char *keys, size_t len)
 
 /* ---- control blocks ------------------------------------------------------------ */
 
+/* frame_count: samples per channel in the client's buffer; stream_id:
+ * index among the client's output (or input) ICStreams. */
 static void
-cblk_init(audio_track_cblk_t *c, uint32_t frame_count, uint8_t out)
+cblk_init(audio_track_cblk_t *c, const struct stream_format *f, uint32_t frame_count,
+	  int stream_id, uint8_t out)
 {
 	memset(c, 0, sizeof(*c));
 	c->frameCount = frame_count;
-	c->streamID = 0;	/* relative to the client's input / output stream base */
+	c->streamID = stream_id;
 	c->loopStart = UINT32_MAX;
 	c->loopEnd = UINT32_MAX;
 	c->volumeLR = 1u << 12 << 16 | 1u << 12;	/* unity, 4.12 */
-	c->sampleRate = PCM_SAMPLE_RATE;
-	c->frameSize = PCM_CHANNELS * PCM_SAMPLE_BYTES;
-	c->channels = PCM_CHANNELS;
+	c->sampleRate = f->rate;
+	c->frameSize = stream_channel_count(f) * SAMPLE_BYTES;
+	c->channels = stream_channel_count(f);
 	c->flowControlFlag = 1;
 	c->out = out;
 	c->bufferTimeoutMs = MAX_STARTUP_TIMEOUT_MS;
@@ -293,18 +305,22 @@ cblk_init(audio_track_cblk_t *c, uint32_t frame_count, uint8_t out)
 }
 
 uint32_t
-af_track_volume_q12(void)
+af_track_volume_q12(unsigned int track)
 {
+	audio_track_cblk_t *c = &s_track_cblk[track];
+
 	/* Written by the ARM (AudioTrack_setVolume): drop the cached copy first. */
-	xthal_dcache_region_invalidate((void *)&s_track_cblk.volumeLR, IC_MAX_DCACHE_LINESIZE);
-	return s_track_cblk.volumeLR;
+	xthal_dcache_region_invalidate((void *)&c->volumeLR, IC_MAX_DCACHE_LINESIZE);
+	return c->volumeLR;
 }
 
 void
-af_track_set_underrun(bool underrun)
+af_track_set_underrun(unsigned int track, bool underrun)
 {
-	s_track_cblk.flowControlFlag = underrun ? 1 : 0;
-	xthal_dcache_region_writeback(&s_track_cblk.flowControlFlag, IC_MAX_DCACHE_LINESIZE);
+	audio_track_cblk_t *c = &s_track_cblk[track];
+
+	c->flowControlFlag = underrun ? 1 : 0;
+	xthal_dcache_region_writeback(&c->flowControlFlag, IC_MAX_DCACHE_LINESIZE);
 }
 
 /* ---- ServiceManager ---------------------------------------------------------- */
@@ -325,6 +341,40 @@ service_manager_call(const struct af_call_hdr *h, size_t size)
 
 /* ---- AudioFlinger -------------------------------------------------------------- */
 
+/* getOutput() / getInput(): the handle for the codec channels in a channel
+ * mask (the left and right bits have the same values for both). */
+static uint32_t
+channel_handle(uint32_t mask, uint32_t both)
+{
+	switch (mask & (AF_CHANNEL_IN_LEFT | AF_CHANNEL_IN_RIGHT)) {
+	case AF_CHANNEL_IN_LEFT:  return AF_LEFT_HANDLE;
+	case AF_CHANNEL_IN_RIGHT: return AF_RIGHT_HANDLE;
+	default:                  return both;
+	}
+}
+
+/* The codec channels of a handle, 0 if it is not one of `both`, left, right. */
+static enum stream_channels
+handle_channels(int handle, int both)
+{
+	if (handle == both)
+		return STREAM_STEREO;
+	if (handle == AF_LEFT_HANDLE)
+		return STREAM_LEFT;
+	if (handle == AF_RIGHT_HANDLE)
+		return STREAM_RIGHT;
+	return 0;
+}
+
+/* Release a track: what unref does, also used when a new track replaces it. */
+static void
+track_release(unsigned int t)
+{
+	g_af.track[t].running = false;
+	g_af.track[t].flush_seq++;
+	g_af.track[t].alive = false;
+}
+
 static int
 create_track(const struct af_createTrack_args *a)
 {
@@ -332,32 +382,74 @@ create_track(const struct af_createTrack_args *a)
 	 * sharedBuffer is not checked: AudioTrack_createTrack() forwards its own
 	 * `void **sharedBuffer` parameter, the address of a local, never NULL.
 	 */
-	if (a->output != AF_OUTPUT_HANDLE || a->channelCount != PCM_CHANNELS ||
-	    a->sampleRate != PCM_SAMPLE_RATE)
+	const struct stream_format f = {
+		.rate = a->sampleRate,
+		.channels = handle_channels(a->output, AF_OUTPUT_HANDLE),
+	};
+
+	if (f.channels == 0 || !stream_format_supported(&f) ||
+	    a->channelCount != (int)stream_channel_count(&f))
 		return reply_binder(AF_BAD_VALUE, BINDER_INVALID_PORT);
 
-	g_af.track_running = false;
-	g_af.track_muted = false;
-	g_af.track_flush_seq++;
-	g_af.track_alive = true;
-	cblk_init(&s_track_cblk, TRACK_FRAME_COUNT, 1);
+	/*
+	 * Tracks on the same codec channels are replaced, as ListenAI's firmware
+	 * replaced its single track: a client that restarted without releasing
+	 * its tracks gets them back. The new track takes the first free slot.
+	 */
+	unsigned int slot = TRACK_COUNT;
+
+	for (unsigned int t = 0; t < TRACK_COUNT; t++) {
+		if (g_af.track[t].alive && (s_track_format[t].channels & f.channels))
+			track_release(t);
+		if (!g_af.track[t].alive && slot == TRACK_COUNT)
+			slot = t;
+	}
+	if (slot == TRACK_COUNT)	/* cannot happen: two live tracks cover both channels */
+		return reply_binder(AF_BAD_VALUE, BINDER_INVALID_PORT);
+
+	struct af_track *t = &g_af.track[slot];
+
+	t->muted = false;
+	s_track_format[slot] = f;
+	playback_stream_open(slot, &f);
+	diag_set(slot == 0 ? DW_TRACK0_FORMAT : DW_TRACK1_FORMAT,
+		 f.rate | (uint32_t)f.channels << 24);
+	/* The client's buffer is the stream FIFO. */
+	cblk_init(&s_track_cblk[slot], &f, stream_frame_samples(&f) * STREAM_FIFO_FRAMES,
+		  (int)slot, 1);
+	t->alive = true;	/* last: from now on the pump plays it (streams.c) */
 	publish_state();
-	return reply_binder(AF_NO_ERROR, TRACK_BINDER);
+	return reply_binder(AF_NO_ERROR, TRACK_BINDER(slot));
 }
 
 static int
 open_record(const struct af_openRecord_args *a)
 {
-	/* The client always receives full stereo frames and picks its channels. */
-	if (a->input != AF_INPUT_HANDLE || a->sampleRate != PCM_SAMPLE_RATE ||
-	    a->channelCount < 1 || a->channelCount > PCM_CHANNELS ||
-	    (a->frameCount != 0 && a->frameCount != PCM_FRAME_SAMPLES))
+	struct stream_format f = {
+		.rate = a->sampleRate,
+		.channels = handle_channels(a->input, AF_INPUT_HANDLE),
+	};
+
+	if (f.channels == 0)
+		return reply_binder(AF_BAD_VALUE, BINDER_INVALID_PORT);
+
+	/*
+	 * A stereo record may ask for one channel: the client then receives
+	 * stereo frames and picks its channels, as with ListenAI's firmware.
+	 */
+	const int channels = (int)stream_channel_count(&f);
+	const int samples = (int)stream_frame_samples(&f);
+
+	if (!stream_format_supported(&f) || a->channelCount < 1 || a->channelCount > channels ||
+	    (a->frameCount != 0 && a->frameCount != samples))
 		return reply_binder(AF_BAD_VALUE, BINDER_INVALID_PORT);
 
 	g_af.record_running = false;
 	capture_stop();
+	capture_stream_open(&f);
+	diag_set(DW_RECORD_FORMAT, f.rate | (uint32_t)f.channels << 24);
 	g_af.record_alive = true;
-	cblk_init(&s_record_cblk, PCM_FRAME_SAMPLES, 0);
+	cblk_init(&s_record_cblk, &f, samples, 0, 0);
 	publish_state();
 	return reply_binder(AF_NO_ERROR, RECORD_BINDER);
 }
@@ -453,9 +545,15 @@ policy_call(const struct af_call_hdr *h, size_t size)
 	switch (h->funcID) {
 	case IAUDIOPOLICYSERVICE_GETOUTPUT:
 		/* 0 means "no output". Also asked for each rate/count/latency query. */
-		return reply_u32(size >= sizeof(struct aps_getOutput_args) ? AF_OUTPUT_HANDLE : 0);
+		if (size < sizeof(struct aps_getOutput_args))
+			return reply_u32(0);
+		return reply_u32(channel_handle(((const struct aps_getOutput_args *)h)->channels,
+						AF_OUTPUT_HANDLE));
 	case IAUDIOPOLICYSERVICE_GETINPUT:
-		return reply_u32(size >= sizeof(struct aps_getInput_args) ? AF_INPUT_HANDLE : 0);
+		if (size < sizeof(struct aps_getInput_args))
+			return reply_u32(0);
+		return reply_u32(channel_handle(((const struct aps_getInput_args *)h)->channels,
+						AF_INPUT_HANDLE));
 	case IAUDIOPOLICYSERVICE_STARTOUTPUT:
 	case IAUDIOPOLICYSERVICE_STOPOUTPUT:
 	case IAUDIOPOLICYSERVICE_RELEASEOUTPUT:
@@ -474,35 +572,38 @@ static int
 track_call(const struct af_call_hdr *h, size_t size)
 {
 	int status = AF_NO_ERROR;
+	unsigned int slot = 0;
 
-	if (h->target_binder != TRACK_BINDER || !g_af.track_alive)
+	while (slot < TRACK_COUNT && h->target_binder != TRACK_BINDER(slot))
+		slot++;
+	if (slot == TRACK_COUNT || !g_af.track[slot].alive)
 		return h->funcID == IAUDIOTRACK_GET_CBLK ? reply_u32(0)
 							 : reply_status(AF_INVALID_OPERATION);
 
+	struct af_track *t = &g_af.track[slot];
+
 	switch (h->funcID) {
 	case IAUDIOTRACK_GET_CBLK:
-		return reply_u32((uint32_t)&s_track_cblk);
+		return reply_u32((uint32_t)&s_track_cblk[slot]);
 	case IAUDIOTRACK_START:
-		g_af.track_running = true;
+		t->running = true;
 		pump_kick();		/* the pump starts the DAC on its next tick */
 		break;
 	case IAUDIOTRACK_STOP:
 	case IAUDIOTRACK_PAUSE:
-		g_af.track_running = false;
+		t->running = false;
 		break;
 	case IAUDIOTRACK_FLUSH:
-		g_af.track_flush_seq++;
+		t->flush_seq++;
 		break;
 	case IAUDIOTRACK_MUTE:
 		if (size < sizeof(struct track_mute_args))
 			status = AF_BAD_VALUE;
 		else
-			g_af.track_muted = ((const struct track_mute_args *)h)->bMute != 0;
+			t->muted = ((const struct track_mute_args *)h)->bMute != 0;
 		break;
 	case IBINDER_FUNCID_UNREF:
-		g_af.track_running = false;
-		g_af.track_flush_seq++;
-		g_af.track_alive = false;
+		track_release(slot);
 		break;
 	default:
 		status = AF_INVALID_OPERATION;
@@ -527,6 +628,7 @@ record_call(const struct af_call_hdr *h)
 	case IAUDIORECORD_GET_CBLK:
 		return reply_u32((uint32_t)&s_record_cblk);
 	case IAUDIORECORD_START:
+		capture_stream_reset();
 		/* Synchronous: OpenRTX accesses ADC01 as soon as this returns. */
 		if (capture_start() != 0) {
 			status = AF_NO_INIT;

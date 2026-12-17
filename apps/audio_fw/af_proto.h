@@ -226,6 +226,10 @@ struct aps_getOutput_args {
 struct aps_getOutput_rets {
 	int output;
 };
+
+/* aps_getOutput_args.channels (AudioSystem.h, audio_channels) */
+#define AF_CHANNEL_OUT_FRONT_LEFT  0x4
+#define AF_CHANNEL_OUT_FRONT_RIGHT 0x8
 struct aps_getInput_args {
 	uint32_t target_binder;
 	int funcID;
@@ -238,6 +242,10 @@ struct aps_getInput_args {
 struct aps_getInput_rets {
 	int input;
 };
+
+/* aps_getInput_args.channels (AudioSystem.h, audio_channels) */
+#define AF_CHANNEL_IN_LEFT  0x4
+#define AF_CHANNEL_IN_RIGHT 0x8
 
 /* ---- IAudioTrack / IAudioRecord ------------------------------------------ */
 

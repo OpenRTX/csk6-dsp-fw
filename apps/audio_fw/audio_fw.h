@@ -28,21 +28,38 @@
 #include "xos.h"
 #include "ic_stream.h"
 
-/* ---- PCM format (fixed by OpenRTX's csk6_codec.c) ------------------------ */
-
-#define PCM_SAMPLE_RATE    48000
-#define PCM_CHANNELS       2		/* interleaved L, R */
-#define PCM_SAMPLE_BYTES   2		/* int16_t */
-#define PCM_FRAME_MS       10
-#define PCM_FRAME_SAMPLES  (PCM_SAMPLE_RATE / 1000 * PCM_FRAME_MS)	/* per channel: 480 */
-#define PCM_FRAME_VALUES   (PCM_FRAME_SAMPLES * PCM_CHANNELS)		/* int16 values: 960 */
-#define PCM_FRAME_BYTES    (PCM_FRAME_VALUES * PCM_SAMPLE_BYTES)	/* 1920 */
-
-/*
- * Channel assignment, as OpenRTX's codec driver expects it:
+/* ---- formats ------------------------------------------------------------------
+ *
+ * The codec runs at a fixed format: ADC01 and DAC01 at 48 kHz, 16-bit,
+ * interleaved stereo. Channel assignment, as OpenRTX's codec driver expects it:
  *   capture  left = microphone,  right = BK4819 RX audio
  *   playback left = speaker,     right = BK4819 TX audio
+ * Audio moves in frames of FRAME_MS.
  */
+
+#define FRAME_MS             10
+#define SAMPLE_BYTES         2		/* int16_t */
+#define CODEC_RATE           48000
+#define CODEC_CHANNELS       2		/* interleaved L, R */
+#define CODEC_FRAME_SAMPLES  (CODEC_RATE / 1000 * FRAME_MS)	/* per channel: 480 */
+#define CODEC_FRAME_VALUES   (CODEC_FRAME_SAMPLES * CODEC_CHANNELS)	/* int16 values: 960 */
+#define CODEC_FRAME_BYTES    (CODEC_FRAME_VALUES * SAMPLE_BYTES)	/* 1920 */
+
+/* Codec channels a stream carries: bit n is codec channel n. */
+enum stream_channels {
+	STREAM_LEFT = 1 << 0,
+	STREAM_RIGHT = 1 << 1,
+	STREAM_STEREO = STREAM_LEFT | STREAM_RIGHT,
+};
+
+/* Format of a stream to or from the ARM. */
+struct stream_format {
+	uint32_t rate;			/* Hz */
+	enum stream_channels channels;
+};
+
+/* Playback tracks: one per playback ICStream (0 and 1), on disjoint codec channels. */
+#define TRACK_COUNT 2
 
 /* Frames of buffering in each ICStream FIFO (DSP <-> ARM). */
 #define STREAM_FIFO_FRAMES 4
@@ -79,13 +96,17 @@
  * from caching them across its loop. Requests that must not be lost
  * (flushes) are sequence counters, not flags.
  */
+struct af_track {
+	volatile bool alive;		/* createTrack .. unref */
+	volatile bool running;		/* start .. stop / pause */
+	volatile bool muted;
+	volatile uint32_t flush_seq;	/* incremented per flush request */
+};
+
 struct af_state {
 	volatile bool record_alive;	/* openRecord .. unref */
 	volatile bool record_running;	/* start .. stop */
-	volatile bool track_alive;	/* createTrack .. unref */
-	volatile bool track_running;	/* start .. stop / pause */
-	volatile bool track_muted;
-	volatile uint32_t track_flush_seq;	/* incremented per flush request */
+	struct af_track track[TRACK_COUNT];	/* index = playback ICStream */
 
 	volatile bool master_mute;
 	volatile int32_t master_volume_q12;	/* master volume, 4.12 fixed point */
@@ -99,19 +120,35 @@ struct af_state {
 
 extern struct af_state g_af;
 
+static inline bool
+tracks_running(void)
+{
+	for (unsigned int t = 0; t < TRACK_COUNT; t++)
+		if (g_af.track[t].running)
+			return true;
+	return false;
+}
+
 /* ---- af_service.c ------------------------------------------------------------ */
 
 int af_service_init(void);			/* export + register the properties */
 int32_t af_service_task(void *arg, int32_t unused);	/* XOS thread entry */
-uint32_t af_track_volume_q12(void);		/* track volume: left << 16 | right */
-void af_track_set_underrun(bool underrun);	/* cblk->flowControlFlag */
+uint32_t af_track_volume_q12(unsigned int track);	/* left << 16 | right, 4.12 */
+void af_track_set_underrun(unsigned int track, bool underrun);	/* cblk->flowControlFlag */
 
 /* ---- streams.c --------------------------------------------------------------- */
 
+extern const struct stream_format codec_format;	/* 48 kHz stereo */
+unsigned int stream_channel_count(const struct stream_format *f);
+unsigned int stream_frame_samples(const struct stream_format *f);	/* per channel */
 int streams_create(void);			/* before lsf_connect() */
 void streams_wait_connected(void);		/* after the ARM's StreamManager_connect() */
-bool capture_stream_put(const int16_t *frame);	/* false: ARM FIFO full, frame dropped */
-void playback_render(int16_t *frame);		/* next 10 ms of track audio; NULL discards */
+bool stream_format_supported(const struct stream_format *f);	/* 8, 16, 24, 48 kHz */
+void capture_stream_open(const struct stream_format *f);	/* record open, nothing running */
+void capture_stream_reset(void);		/* record start: forget earlier audio */
+bool capture_stream_put(const int16_t *frame);	/* codec frame; false: ARM FIFO full, dropped */
+void playback_stream_open(unsigned int track, const struct stream_format *f);	/* track not alive */
+void playback_render(int16_t *frame);		/* next 10 ms of all tracks; NULL discards */
 
 /* ---- capture backend (capture_adc.c | capture_tone.c) ------------------------ */
 

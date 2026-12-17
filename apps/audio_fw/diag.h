@@ -67,14 +67,35 @@ enum diag_word {
 	DW_TRACE_DAC_ISR,	/* +13C DAC callbacks */
 	DW_TRACE_DAC_EVT,	/* +140 last DAC event | last driver result << 16 */
 
+	/* stream formats: rate in Hz | enum stream_channels << 24 */
+	DW_RECORD_FORMAT,	/* +144 set at openRecord */
+	DW_TRACK0_FORMAT,	/* +148 set at createTrack, track on ICStream 0 */
+	DW_TRACK1_FORMAT,	/* +14C set at createTrack, track on ICStream 1 */
+
+	/* AUDIO_FW_TRACE only: CPU cycles of the pump's work per tick (after the wakeup) */
+	DW_TRACE_PUMP_CYCLES,	/* +150 last tick */
+	DW_TRACE_PUMP_MAX,	/* +154 most since boot */
+
+	/* AUDIO_FW_RESAMPLER_BENCH only (test hook): CPU cycles per 10 ms of one channel,
+	 * measured once after bring-up; the CPU clock to compare them with */
+	DW_BENCH_CPU_HZ,	/* +158 */
+	DW_BENCH_DECIMATE_2,	/* +15C 48 -> 24 kHz */
+	DW_BENCH_DECIMATE_3,	/* +160 48 -> 16 kHz */
+	DW_BENCH_DECIMATE_6,	/* +164 48 ->  8 kHz */
+	DW_BENCH_INTERPOLATE_2,	/* +168 24 -> 48 kHz */
+	DW_BENCH_INTERPOLATE_3,	/* +16C 16 -> 48 kHz */
+	DW_BENCH_INTERPOLATE_6,	/* +170  8 -> 48 kHz */
+	DW_BENCH_MAX_ERROR,	/* +174 largest difference from a double-precision reference, LSB */
+
 	DW_COUNT
 };
 
 /* DW_STATE bits */
 #define DS_RECORD_RUNNING  (1u << 0)
-#define DS_TRACK_RUNNING   (1u << 1)
+#define DS_TRACK_RUNNING   (1u << 1)	/* track 0; track 1 << DS_TRACK_SHIFT */
 #define DS_RECORD_ALIVE    (1u << 2)
-#define DS_TRACK_ALIVE     (1u << 3)
+#define DS_TRACK_ALIVE     (1u << 3)	/* track 0; track 1 << DS_TRACK_SHIFT */
+#define DS_TRACK_SHIFT     8
 
 #define DIAG_WORDS_OFFSET  0xC0u
 

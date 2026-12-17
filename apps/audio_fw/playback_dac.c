@@ -41,12 +41,12 @@
 
 #include "Driver_DAC.h"
 
-#define RING_VALUES (CODEC_RING_FRAMES * PCM_FRAME_VALUES)
+#define RING_VALUES (CODEC_RING_FRAMES * CODEC_FRAME_VALUES)
 _Static_assert(RING_VALUES <= 4095, "the playback ring must fit one DMA block (4095 items)");
 
-#define STANDBY_FRAMES (DAC_STANDBY_MS / PCM_FRAME_MS)
+#define STANDBY_FRAMES (DAC_STANDBY_MS / FRAME_MS)
 
-SHARE_SRAM static int16_t s_ring[CODEC_RING_FRAMES][PCM_FRAME_VALUES];
+SHARE_SRAM static int16_t s_ring[CODEC_RING_FRAMES][CODEC_FRAME_VALUES];
 
 enum dac_state {
 	DAC_UNCONFIGURED,
@@ -72,7 +72,7 @@ dma_frame(void)
 {
 	uint32_t offset = DAC_DmaAddr(dac()) - (uint32_t)s_ring;
 
-	return offset / PCM_FRAME_BYTES % CODEC_RING_FRAMES;
+	return offset / CODEC_FRAME_BYTES % CODEC_RING_FRAMES;
 }
 
 static int32_t
@@ -189,16 +189,16 @@ refill(void)
 		int16_t *frame = s_ring[s_refill];
 
 		playback_render(frame);
-		xthal_dcache_region_writeback(frame, PCM_FRAME_BYTES);
+		xthal_dcache_region_writeback(frame, CODEC_FRAME_BYTES);
 		s_refill = (s_refill + 1) % CODEC_RING_FRAMES;
-		s_idle_frames = g_af.track_running ? 0 : s_idle_frames + 1;
+		s_idle_frames = tracks_running() ? 0 : s_idle_frames + 1;
 	}
 }
 
 void
 playback_tick(void)
 {
-	if (g_af.track_running && s_state == DAC_STOPPING) {
+	if (tracks_running() && s_state == DAC_STOPPING) {
 		/* Cancel the standby, atomically with the interrupt's STOPPING -> IDLE. */
 		uint32_t ps = xos_disable_interrupts();
 
@@ -206,7 +206,7 @@ playback_tick(void)
 			s_state = DAC_RUNNING;
 		xos_restore_interrupts(ps);
 	}
-	if (g_af.track_running && (s_state == DAC_UNCONFIGURED || s_state == DAC_IDLE)) {
+	if (tracks_running() && (s_state == DAC_UNCONFIGURED || s_state == DAC_IDLE)) {
 		int32_t err = s_state == DAC_UNCONFIGURED ? configure() : 0;
 
 		if (err == 0)
